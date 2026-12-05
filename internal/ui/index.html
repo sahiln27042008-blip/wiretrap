@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WireTrap — Interactive Distributed Wire Debugger</title>
+  <style>
+    :root { --bg:#0b0e14; --surface:#121722; --border:#232c3d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --amber:#d29922; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .wrap { max-width:1200px; margin:0 auto; padding:24px 20px; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid var(--border); padding-bottom:16px; margin-bottom:20px; }
+    h1 { margin:0; font-size:22px; }
+    .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    select, button, input, textarea { background:var(--surface); border:1px solid var(--border); color:var(--text); padding:7px 11px; border-radius:6px; font-size:13px; }
+    button { cursor:pointer; }
+    button:hover { border-color:var(--accent); }
+    button.primary { background:rgba(88,166,255,0.16); border-color:var(--accent); }
+    button.danger { background:rgba(248,81,73,0.15); border-color:var(--red); color:#ff7b72; }
+    button.warn { background:rgba(210,153,34,0.15); border-color:var(--amber); color:#f2cc60; }
+    .grid { display:grid; grid-template-columns:1.2fr 1fr; gap:18px; }
+    @media (max-width: 900px) { .grid { grid-template-columns:1fr; } }
+    .panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:16px; }
+    .panel h2 { margin:0 0 12px; font-size:15px; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); }
+    .frame { border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:12px; background:#0d1118; }
+    .frame-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; font-family:var(--mono); font-size:12px; }
+    .badge { padding:2px 8px; border-radius:999px; font-size:11px; font-family:var(--mono); border:1px solid var(--border); }
+    .badge.REQUEST { color:#79b8ff; border-color:#326ce5; }
+    .badge.RESPONSE { color:#d2a8ff; border-color:#8957e5; }
+    pre { margin:8px 0; padding:10px; background:#070a0f; border:1px solid var(--border); border-radius:6px; font-family:var(--mono); font-size:12px; overflow-x:auto; max-height:140px; }
+    .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+    .trace-row { font-family:var(--mono); font-size:12px; padding:6px 8px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; gap:8px; }
+    .mono { font-family:var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>WireTrap Control Plane</h1>
+        <div class="mono" style="font-size:12px;color:var(--muted)" id="meta">Connecting...</div>
+      </div>
+      <div class="controls">
+        <label class="mono" style="font-size:12px">Mode:
+          <select id="mode">
+            <option value="interactive">Interactive (Pause Every Hop)</option>
+            <option value="auto">Auto (Seeded + Markov Link)</option>
+          </select>
+        </label>
+        <label class="mono" style="font-size:12px">Link Physics:
+          <select id="linkProfile">
+            <option value="fiber-healthy">Fiber (Healthy 1ms)</option>
+            <option value="fiber-degraded">Fiber (Degraded / Burst Loss)</option>
+            <option value="wireless-strong">Wireless (Short-Range High-Intensity)</option>
+            <option value="wireless-weak">Wireless (Long-Range Low-Intensity)</option>
+            <option value="multipath-ecmp">Multi-Cable (ECMP Reorder)</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="panel">
+        <h2>Paused Breakpoints (<span id="pendingCount">0</span>)</h2>
+        <div id="pendingList"></div>
+      </div>
+      <div class="panel">
+        <h2>Flight Recorder Trace (<span id="traceCount">0</span>)</h2>
+        <div id="traceList" style="max-height:540px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const modeSel = document.getElementById("mode");
+    const linkSel = document.getElementById("linkProfile");
+    const pendingList = document.getElementById("pendingList");
+    const traceList = document.getElementById("traceList");
+
+    async function decide(id, payload) {
+      await fetch("/api/decide", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id, decision: payload })
+      });
+      await refresh();
+    }
+
+    async function customDeliver(id) {
+      const delayMs = parseInt(document.getElementById("delay-" + id).value || "0", 10);
+      const customBody = document.getElementById("body-" + id).value;
+      const customStatus = parseInt(document.getElementById("status-" + id).value || "0", 10);
+      await decide(id, { action: "deliver", delayMs, customBody, customStatus });
+    }
+
+    async function refresh() {
+      const res = await fetch("/api/state");
+      const s = await res.json();
+      modeSel.value = s.mode;
+      linkSel.value = s.linkProfile;
+      document.getElementById("meta").textContent =
+        `seed=${s.seed} | routes=[${(s.routes || []).join(", ")}] | link=${s.linkProfile} (bad=${s.badLink})`;
+
+      const pending = s.pending || [];
+      document.getElementById("pendingCount").textContent = pending.length;
+      pendingList.innerHTML = pending.length === 0
+        ? '<div class="mono" style="color:var(--muted);font-size:12px">No paused frames. Send traffic through /trap/&lt;route&gt;/...</div>'
+        : pending.map(f => `
+          <div class="frame">
+            <div class="frame-head">
+              <span><strong>${f.route}</strong> &middot; ${f.method} ${f.path} ${f.status ? "(" + f.status + ")" : ""}</span>
+              <span class="badge ${f.phase}">${f.phase}</span>
+            </div>
+            <pre>${(f.bodyPreview || "(empty body)").replace(/</g, "&lt;")}</pre>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+              <input id="delay-${f.id}" type="number" placeholder="Delay ms (e.g. 21000)" style="width:165px" />
+              <input id="status-${f.id}" type="number" placeholder="Status (e.g. 200)" style="width:140px" />
+            </div>
+            <textarea id="body-${f.id}" rows="2" placeholder="Optional custom JSON body override..." style="width:100%;margin-top:6px"></textarea>
+            <div class="actions">
+              <button class="primary" onclick='decide("${f.id}", {action:"deliver"})'>Deliver Now</button>
+              <button onclick='customDeliver("${f.id}")'>Deliver Modified / Delayed</button>
+              <button class="warn" onclick='decide("${f.id}", {action:"deliver", delayMs:21000})'>Stall 21s</button>
+              <button class="warn" onclick='decide("${f.id}", {action:"duplicate", duplicateN:2})'>Duplicate 2x</button>
+              <button class="danger" onclick='decide("${f.id}", {action:"rst"})'>TCP RST</button>
+              <button class="danger" onclick='decide("${f.id}", {action:"drop"})'>Drop (Blackhole)</button>
+              <button class="danger" onclick='decide("${f.id}", {action:"inject_503"})'>Inject 503</button>
+            </div>
+          </div>
+        `).join("");
+
+      const trace = (s.trace || []).slice().reverse();
+      document.getElementById("traceCount").textContent = trace.length;
+      traceList.innerHTML = trace.map(t => `
+        <div class="trace-row">
+          <span>#${t.seq} [${t.route}] ${t.phase} ${t.method} ${t.path} ${t.status || ""}</span>
+          <span style="color:${t.action === "deliver" ? "var(--green)" : "var(--red)"}">${t.action}${t.delayMs ? " +" + t.delayMs + "ms" : ""}</span>
+        </div>
+      `).join("");
+    }
+
+    modeSel.addEventListener("change", async () => {
+      await fetch("/api/mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode: modeSel.value }) });
+      refresh();
+    });
+    linkSel.addEventListener("change", async () => {
+      await fetch("/api/link", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ linkProfile: linkSel.value }) });
+      refresh();
+    });
+
+    const ev = new EventSource("/api/events");
+    ev.onmessage = () => refresh();
+    refresh();
+  </script>
+</body>
+</html>
