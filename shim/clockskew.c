@@ -1,12 +1,26 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
 #include <time.h>
 
 // WireTrap LD_PRELOAD clock skew shim for Linux containers.
-// Set WIRETRAP_CLOCK_SKEW_MS=+15001 or -15001 to inject deterministic clock drift.
+// Supports both static WIRETRAP_CLOCK_SKEW_MS and live WIRETRAP_CLOCK_SKEW_FILE
+// so the WireTrap Web UI slider can adjust clock drift without restarting containers.
 static long long get_skew_ms(void) {
+    const char *file = getenv("WIRETRAP_CLOCK_SKEW_FILE");
+    if (file && *file) {
+        FILE *f = fopen(file, "r");
+        if (f) {
+            char buf[64];
+            if (fgets(buf, sizeof(buf), f)) {
+                fclose(f);
+                return atoll(buf);
+            }
+            fclose(f);
+        }
+    }
     const char *env = getenv("WIRETRAP_CLOCK_SKEW_MS");
     if (!env || !*env) return 0;
     return atoll(env);

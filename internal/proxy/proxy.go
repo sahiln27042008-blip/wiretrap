@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,21 +27,42 @@ const (
 type ActionKind string
 
 const (
-	ActionDeliver   ActionKind = "deliver"
-	ActionDrop      ActionKind = "drop"
-	ActionReset     ActionKind = "rst"
-	ActionInject503 ActionKind = "inject_503"
-	ActionDuplicate ActionKind = "duplicate"
+	ActionDeliver             ActionKind = "deliver"
+	ActionDrop                ActionKind = "drop"
+	ActionReset               ActionKind = "rst"
+	ActionInject503           ActionKind = "inject_503"
+	ActionDuplicate           ActionKind = "duplicate"
+	ActionDuplicateConcurrent ActionKind = "duplicate_concurrent"
+	ActionServeStale          ActionKind = "serve_stale"
 )
 
 type Decision struct {
-	Action       ActionKind        `json:"action"`
-	DelayMs      int               `json:"delayMs,omitempty"`
-	CustomStatus int               `json:"customStatus,omitempty"`
-	CustomBody   string            `json:"customBody,omitempty"`
-	StripHeaders []string          `json:"stripHeaders,omitempty"`
-	DuplicateN   int               `json:"duplicateN,omitempty"`
-	SetHeaders   map[string]string `json:"setHeaders,omitempty"`
+	Action              ActionKind        `json:"action"`
+	DelayMs             int               `json:"delayMs,omitempty"`
+	CustomStatus        int               `json:"customStatus,omitempty"`
+	CustomBody          string            `json:"customBody,omitempty"`
+	StripHeaders        []string          `json:"stripHeaders,omitempty"`
+	DuplicateN          int               `json:"duplicateN,omitempty"`
+	SetHeaders          map[string]string `json:"setHeaders,omitempty"`
+	ThrottleBytesPerSec int               `json:"throttleBytesPerSec,omitempty"`
+	TruncateBytes       int               `json:"truncateBytes,omitempty"`
+	CacheStale          bool              `json:"cacheStale,omitempty"`
+}
+
+type BreakpointRule struct {
+	ID           string `json:"id"`
+	Route        string `json:"route"`        // "" = any
+	Phase        Phase  `json:"phase"`        // "" = any
+	Method       string `json:"method"`       // "" = any (e.g. POST, DELETE)
+	PathContains string `json:"pathContains"` // "" = any (e.g. /charge)
+	Enabled      bool   `json:"enabled"`
+}
+
+type StaleEntry struct {
+	Key       string `json:"key"`
+	Status    int    `json:"status"`
+	Body      string `json:"body"`
+	CachedAt  int64  `json:"cachedAt"`
 }
 
 type PendingFrame struct {
@@ -87,23 +109,28 @@ type EngineConfig struct {
 }
 
 type Engine struct {
-	mu          sync.Mutex
-	cfg         EngineConfig
-	targets     map[string]*url.URL
-	linkSim     *link.Simulator
-	pending     map[string]*PendingFrame
-	pendingList []*PendingFrame
-	trace       []TraceEvent
-	seq         atomic.Int64
-	client      *http.Client
-	traceFile   *os.File
-	sseClients  map[chan string]struct{}
-	autoRules   map[string]Decision // route+":"+phase -> auto override
+	mu              sync.Mutex
+	cfg             EngineConfig
+	targets         map[string]*url.URL
+	linkSim         *link.Simulator
+	pending         map[string]*PendingFrame
+	pendingList     []*PendingFrame
+	trace           []TraceEvent
+	breakpointRules []BreakpointRule
+	staleCache      map[string]StaleEntry
+	seq             atomic.Int64
+	client          *http.Client
+	traceFile       *os.File
+	sseClients      map[chan string]struct{}
+	autoRules       map[string]Decision
 }
 
 func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if cfg.Mode == "" {
 		cfg.Mode = "interactive"
+	}
+	if cfg.Seed == 0 {
+		cfg.Seed = 42
 	}
 	if cfg.LinkProfile == "" {
 		cfg.LinkProfile = "fiber-healthy"
@@ -136,6 +163,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		targets:    targets,
 		linkSim:    link.NewSimulator(prof, cfg.Seed),
 		pending:    make(map[string]*PendingFrame),
+		staleCache: make(map[string]StaleEntry),
 		sseClients: make(map[chan string]struct{}),
 		autoRules:  make(map[string]Decision),
 		traceFile:  tf,
@@ -151,12 +179,79 @@ func (e *Engine) Close() {
 	}
 }
 
+func (e *Engine) UpsertRoute(name, target string) error {
+	name = strings.TrimSpace(name)
+	target = strings.TrimSpace(target)
+	if name == "" || target == "" {
+		return fmt.Errorf("route name and target are required")
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.targets[name] = u
+	e.broadcastLocked("state_change")
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) DeleteRoute(name string) {
+	e.mu.Lock()
+	delete(e.targets, name)
+	e.broadcastLocked("state_change")
+	e.mu.Unlock()
+}
+
+func (e *Engine) AddBreakpointRule(rule BreakpointRule) {
+	e.mu.Lock()
+	if rule.ID == "" {
+		rule.ID = fmt.Sprintf("bp-%d", time.Now().UnixNano())
+	}
+	rule.Method = strings.ToUpper(strings.TrimSpace(rule.Method))
+	rule.Enabled = true
+	e.breakpointRules = append(e.breakpointRules, rule)
+	e.broadcastLocked("state_change")
+	e.mu.Unlock()
+}
+
+func (e *Engine) DeleteBreakpointRule(id string) {
+	e.mu.Lock()
+	out := e.breakpointRules[:0]
+	for _, r := range e.breakpointRules {
+		if r.ID != id {
+			out = append(out, r)
+		}
+	}
+	e.breakpointRules = out
+	e.broadcastLocked("state_change")
+	e.mu.Unlock()
+}
+
+func (e *Engine) ClearStaleCache() {
+	e.mu.Lock()
+	e.staleCache = make(map[string]StaleEntry)
+	e.broadcastLocked("state_change")
+	e.mu.Unlock()
+}
+
+func (e *Engine) SetSeed(seed uint32) {
+	e.mu.Lock()
+	e.cfg.Seed = seed
+	prof, ok := link.Presets[e.cfg.LinkProfile]
+	if !ok {
+		prof = link.Presets["fiber-healthy"]
+	}
+	e.linkSim = link.NewSimulator(prof, seed)
+	e.broadcastLocked("state_change")
+	e.mu.Unlock()
+}
+
 func (e *Engine) SetMode(mode string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.cfg.Mode = mode
 	if mode == "auto" {
-		// Release any currently paused frames with deliver
 		for id, f := range e.pending {
 			select {
 			case f.decideCh <- Decision{Action: ActionDeliver}:
@@ -222,18 +317,24 @@ func (e *Engine) Decide(id string, d Decision) bool {
 func (e *Engine) Snapshot() map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	routes := make([]string, 0, len(e.targets))
-	for k := range e.targets {
-		routes = append(routes, k)
+	routes := make([]RouteConfig, 0, len(e.targets))
+	for k, u := range e.targets {
+		routes = append(routes, RouteConfig{Name: k, Target: u.String()})
+	}
+	staleList := make([]StaleEntry, 0, len(e.staleCache))
+	for _, v := range e.staleCache {
+		staleList = append(staleList, v)
 	}
 	return map[string]any{
-		"mode":        e.cfg.Mode,
-		"seed":        e.cfg.Seed,
-		"linkProfile": e.cfg.LinkProfile,
-		"badLink":     e.linkSim.InBad,
-		"routes":      routes,
-		"pending":     e.pendingList,
-		"trace":       e.trace,
+		"mode":            e.cfg.Mode,
+		"seed":            e.cfg.Seed,
+		"linkProfile":     e.cfg.LinkProfile,
+		"badLink":         e.linkSim.InBad,
+		"routes":          routes,
+		"breakpointRules": e.breakpointRules,
+		"staleCache":      staleList,
+		"pending":         e.pendingList,
+		"trace":           e.trace,
 	}
 }
 
@@ -279,18 +380,46 @@ func (e *Engine) recordTrace(ev TraceEvent) {
 	e.mu.Unlock()
 }
 
+func (e *Engine) matchesBreakpointsLocked(route string, phase Phase, method, path string) bool {
+	if len(e.breakpointRules) == 0 {
+		return true
+	}
+	anyEnabled := false
+	for _, r := range e.breakpointRules {
+		if !r.Enabled {
+			continue
+		}
+		anyEnabled = true
+		if r.Route != "" && r.Route != route {
+			continue
+		}
+		if r.Phase != "" && r.Phase != phase {
+			continue
+		}
+		if r.Method != "" && r.Method != strings.ToUpper(method) {
+			continue
+		}
+		if r.PathContains != "" && !strings.Contains(path, r.PathContains) {
+			continue
+		}
+		return true
+	}
+	return !anyEnabled
+}
+
 func (e *Engine) awaitDecision(route string, phase Phase, method, path string, status int, hdrs map[string]string, body []byte) (Decision, link.Sample) {
 	e.mu.Lock()
 	sample := e.linkSim.Step()
 	mode := e.cfg.Mode
 	autoRule, hasRule := e.autoRules[route+":"+string(phase)]
+	shouldPause := mode == "interactive" && e.matchesBreakpointsLocked(route, phase, method, path)
 	e.mu.Unlock()
 
-	if mode == "auto" {
-		if hasRule {
+	if !shouldPause {
+		if mode == "auto" && hasRule {
 			return autoRule, sample
 		}
-		if sample.Drop {
+		if mode == "auto" && sample.Drop {
 			return Decision{Action: ActionDrop, DelayMs: sample.DelayMs}, sample
 		}
 		return Decision{Action: ActionDeliver, DelayMs: sample.DelayMs}, sample
@@ -336,7 +465,7 @@ func sendTCPReset(w http.ResponseWriter) bool {
 		return false
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetLinger(0) // Kernel sends immediate TCP RST
+		_ = tc.SetLinger(0)
 	}
 	_ = conn.Close()
 	return true
@@ -352,10 +481,41 @@ func flattenHeaders(h http.Header) map[string]string {
 	return out
 }
 
+func writeThrottled(w http.ResponseWriter, body []byte, bytesPerSec int) {
+	if bytesPerSec <= 0 {
+		_, _ = w.Write(body)
+		return
+	}
+	flusher, _ := w.(http.Flusher)
+	chunk := bytesPerSec / 10
+	if chunk < 1 {
+		chunk = 1
+	}
+	interval := time.Second / time.Duration(bytesPerSec/chunk)
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	for i := 0; i < len(body); i += chunk {
+		end := i + chunk
+		if end > len(body) {
+			end = len(body)
+		}
+		_, _ = w.Write(body[i:end])
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if end < len(body) {
+			time.Sleep(interval)
+		}
+	}
+}
+
 func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWriter, r *http.Request) {
+	cacheKey := route + ":" + r.Method + ":" + targetPath
 	e.mu.Lock()
 	targetURL, ok := e.targets[route]
 	profName := e.cfg.LinkProfile
+	staleEntry, hasStale := e.staleCache[cacheKey]
 	e.mu.Unlock()
 	if !ok {
 		http.Error(w, fmt.Sprintf("unknown wiretrap route %q", route), http.StatusBadGateway)
@@ -366,6 +526,26 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 	_ = r.Body.Close()
 	reqHdrs := flattenHeaders(r.Header)
 	idemKey := r.Header.Get("Idempotency-Key")
+
+	// Serve stale cached response if enabled for this route+method+path
+	if hasStale && r.Method == http.MethodGet {
+		e.recordTrace(TraceEvent{
+			Seq:          e.seq.Add(1),
+			TimestampMs:  time.Now().UnixMilli(),
+			Route:        route,
+			Phase:        PhaseResponse,
+			Method:       r.Method,
+			Path:         targetPath,
+			Status:       staleEntry.Status,
+			Action:       ActionServeStale,
+			LinkProfile:  profName,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-WireTrap-Stale-Cache", "HIT")
+		w.WriteHeader(staleEntry.Status)
+		_, _ = w.Write([]byte(staleEntry.Body))
+		return
+	}
 
 	// Breakpoint 1: Outbound Request
 	reqDec, reqSample := e.awaitDecision(route, PhaseRequest, r.Method, targetPath, 0, reqHdrs, reqBody)
@@ -394,7 +574,6 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 		}
 		return
 	case ActionDrop:
-		// Silent blackhole: hold until client context cancels
 		<-r.Context().Done()
 		return
 	case ActionInject503:
@@ -407,22 +586,13 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 		forwardBody = []byte(reqDec.CustomBody)
 	}
 
-	upstreamCount := 1
-	if reqDec.Action == ActionDuplicate && reqDec.DuplicateN > 1 {
-		upstreamCount = reqDec.DuplicateN
-	}
-
-	var resp *http.Response
-	var respBody []byte
-	for i := 0; i < upstreamCount; i++ {
+	buildReq := func() (*http.Request, error) {
 		u := *targetURL
 		u.Path = targetPath
 		u.RawQuery = r.URL.RawQuery
-
 		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), bytes.NewReader(forwardBody))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
+			return nil, err
 		}
 		for k, vals := range r.Header {
 			skip := false
@@ -441,15 +611,69 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 		for k, v := range reqDec.SetHeaders {
 			upReq.Header.Set(k, v)
 		}
+		return upReq, nil
+	}
 
-		var doErr error
-		resp, doErr = e.client.Do(upReq)
-		if doErr != nil {
-			http.Error(w, fmt.Sprintf("upstream error: %v", doErr), http.StatusBadGateway)
+	var resp *http.Response
+	var respBody []byte
+
+	if reqDec.Action == ActionDuplicateConcurrent {
+		n := reqDec.DuplicateN
+		if n < 2 {
+			n = 2
+		}
+		startGate := make(chan struct{})
+		var wg sync.WaitGroup
+		var firstMu sync.Mutex
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				upReq, err := buildReq()
+				if err != nil {
+					return
+				}
+				<-startGate
+				r2, err := e.client.Do(upReq)
+				if err != nil {
+					return
+				}
+				b2, _ := io.ReadAll(r2.Body)
+				_ = r2.Body.Close()
+				firstMu.Lock()
+				if resp == nil {
+					resp = r2
+					respBody = b2
+				}
+				firstMu.Unlock()
+			}()
+		}
+		close(startGate)
+		wg.Wait()
+		if resp == nil {
+			http.Error(w, "upstream error during concurrent replay", http.StatusBadGateway)
 			return
 		}
-		respBody, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+	} else {
+		upstreamCount := 1
+		if reqDec.Action == ActionDuplicate && reqDec.DuplicateN > 1 {
+			upstreamCount = reqDec.DuplicateN
+		}
+		for i := 0; i < upstreamCount; i++ {
+			upReq, err := buildReq()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			var doErr error
+			resp, doErr = e.client.Do(upReq)
+			if doErr != nil {
+				http.Error(w, fmt.Sprintf("upstream error: %v", doErr), http.StatusBadGateway)
+				return
+			}
+			respBody, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
 	}
 
 	respHdrs := flattenHeaders(resp.Header)
@@ -472,12 +696,23 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 		Headers:        respHdrs,
 	})
 
+	if respDec.CacheStale {
+		e.mu.Lock()
+		e.staleCache[cacheKey] = StaleEntry{
+			Key:      cacheKey,
+			Status:   resp.StatusCode,
+			Body:     string(respBody),
+			CachedAt: time.Now().UnixMilli(),
+		}
+		e.broadcastLocked("state_change")
+		e.mu.Unlock()
+	}
+
 	if respDec.DelayMs > 0 {
 		time.Sleep(time.Duration(respDec.DelayMs) * time.Millisecond)
 	}
 	switch respDec.Action {
 	case ActionReset:
-		// Real post-commit TCP RST: server committed, client gets ECONNRESET!
 		if !sendTCPReset(w) {
 			http.Error(w, "wiretrap: post-commit reset", http.StatusBadGateway)
 		}
@@ -498,6 +733,9 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 	if respDec.CustomBody != "" {
 		outBody = []byte(respDec.CustomBody)
 	}
+	if respDec.TruncateBytes > 0 && respDec.TruncateBytes < len(outBody) {
+		outBody = outBody[:respDec.TruncateBytes]
+	}
 	for k, vals := range resp.Header {
 		if http.CanonicalHeaderKey(k) == "Content-Length" {
 			continue
@@ -507,5 +745,5 @@ func (e *Engine) HandleProxy(route string, targetPath string, w http.ResponseWri
 		}
 	}
 	w.WriteHeader(outStatus)
-	_, _ = w.Write(outBody)
+	writeThrottled(w, outBody, respDec.ThrottleBytesPerSec)
 }

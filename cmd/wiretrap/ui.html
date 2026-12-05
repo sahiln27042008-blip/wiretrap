@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WireTrap — Adversarial Enterprise Cage &amp; Wire Debugger</title>
+  <style>
+    :root { --bg:#0b0e14; --surface:#121722; --border:#232c3d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --amber:#d29922; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .wrap { max-width:1360px; margin:0 auto; padding:20px; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid var(--border); padding-bottom:14px; margin-bottom:18px; }
+    h1 { margin:0; font-size:21px; }
+    .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    select, button, input, textarea { background:var(--surface); border:1px solid var(--border); color:var(--text); padding:6px 10px; border-radius:6px; font-size:12.5px; }
+    button { cursor:pointer; }
+    button:hover { border-color:var(--accent); }
+    button.primary { background:rgba(88,166,255,0.16); border-color:var(--accent); }
+    button.danger { background:rgba(248,81,73,0.15); border-color:var(--red); color:#ff7b72; }
+    button.warn { background:rgba(210,153,34,0.15); border-color:var(--amber); color:#f2cc60; }
+    .top-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:14px; margin-bottom:16px; }
+    .main-grid { display:grid; grid-template-columns:1.35fr 1fr; gap:16px; }
+    @media (max-width: 1000px) { .top-grid, .main-grid { grid-template-columns:1fr; } }
+    .panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px; }
+    .panel h2 { margin:0 0 10px; font-size:13px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+    .frame { border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:10px; background:#0d1118; }
+    .frame-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; font-family:var(--mono); font-size:12px; }
+    .badge { padding:2px 8px; border-radius:999px; font-size:11px; font-family:var(--mono); border:1px solid var(--border); }
+    .badge.REQUEST { color:#79b8ff; border-color:#326ce5; }
+    .badge.RESPONSE { color:#d2a8ff; border-color:#8957e5; }
+    .badge.GREEN { color:var(--green); border-color:var(--green); }
+    .badge.RED { color:var(--red); border-color:var(--red); }
+    .badge.DISCONNECTED { color:var(--amber); border-color:var(--amber); }
+    pre { margin:6px 0; padding:8px; background:#070a0f; border:1px solid var(--border); border-radius:6px; font-family:var(--mono); font-size:11.5px; overflow-x:auto; max-height:120px; }
+    .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:5px 0; border-bottom:1px solid var(--border); font-family:var(--mono); font-size:12px; }
+    .mono { font-family:var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>WireTrap — Enterprise Cage &amp; Wire Debugger</h1>
+        <div class="mono" style="font-size:12px;color:var(--muted)" id="meta">Connecting...</div>
+      </div>
+      <div class="controls">
+        <label class="mono" style="font-size:12px">Seed:
+          <input id="seedInput" type="number" value="42" style="width:76px" />
+          <button onclick="setSeed()">Set</button>
+        </label>
+        <label class="mono" style="font-size:12px">Mode:
+          <select id="mode">
+            <option value="interactive">Interactive (Breakpoints)</option>
+            <option value="auto">Auto (Seeded + Markov)</option>
+          </select>
+        </label>
+        <label class="mono" style="font-size:12px">Link Physics:
+          <select id="linkProfile">
+            <option value="fiber-healthy">Fiber (Healthy 1ms)</option>
+            <option value="fiber-degraded">Fiber (Degraded / Burst Loss)</option>
+            <option value="wireless-strong">Wireless (Short-Range)</option>
+            <option value="wireless-weak">Wireless (Long-Range Weak)</option>
+            <option value="multipath-ecmp">Multi-Cable (ECMP Reorder)</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <div class="top-grid">
+      <div class="panel">
+        <h2>Dynamic Route Manager</h2>
+        <div style="display:flex;gap:6px;margin-bottom:8px">
+          <input id="rtName" placeholder="route (e.g. stripe)" style="width:110px" />
+          <input id="rtTarget" placeholder="http://127.0.0.1:3001" style="flex:1" />
+          <button class="primary" onclick="addRoute()">Add</button>
+        </div>
+        <div id="routesList"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Conditional Breakpoints &amp; Stale Cache</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <input id="bpMethod" placeholder="POST" style="width:68px" />
+          <input id="bpPath" placeholder="/charge" style="flex:1" />
+          <button class="primary" onclick="addBreakpoint()">Add Rule</button>
+        </div>
+        <div id="bpList"></div>
+        <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center">
+          <span class="mono" style="font-size:11.5px;color:var(--muted)" id="staleCount">Stale Cache: 0</span>
+          <button onclick="clearStale()">Clear Stale Cache</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Ground-Truth Postgres Oracle <span id="oracleBadge" class="badge DISCONNECTED">DISCONNECTED</span></h2>
+        <div id="oracleBody" class="mono" style="font-size:12px;color:var(--muted)">Waiting for check...</div>
+        <div style="margin-top:8px"><button onclick="refreshOracle()">Check SQL Invariants Now</button></div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-bottom:16px">
+      <h2>Container &amp; Clock Nemesis (Docker Engine + LD_PRELOAD Shim)</h2>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+        <span class="mono" style="font-size:12px">Clock Skew (target=enterprise-service):</span>
+        <input id="skewSlider" type="range" min="-60000" max="60000" step="1000" value="0" style="width:220px" oninput="document.getElementById('skewVal').textContent=this.value+'ms'" />
+        <span id="skewVal" class="mono" style="font-size:12px">0ms</span>
+        <button class="warn" onclick="applySkew()">Apply Clock Skew</button>
+      </div>
+      <div id="nemesisList" class="mono" style="font-size:12px;color:var(--muted)">Loading containers...</div>
+    </div>
+
+    <div class="main-grid">
+      <div class="panel">
+        <h2>Paused Breakpoints — Release Any Order (<span id="pendingCount">0</span>)</h2>
+        <div id="pendingList"></div>
+      </div>
+      <div class="panel">
+        <h2>Flight Recorder Trace (<span id="traceCount">0</span>)</h2>
+        <div id="traceList" style="max-height:540px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const modeSel = document.getElementById("mode");
+    const linkSel = document.getElementById("linkProfile");
+
+    async function postJson(url, body) {
+      await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    }
+    async function addRoute() {
+      await postJson("/api/routes", { name: document.getElementById("rtName").value, target: document.getElementById("rtTarget").value });
+      document.getElementById("rtName").value = "";
+      document.getElementById("rtTarget").value = "";
+      refresh();
+    }
+    async function delRoute(name) { await fetch("/api/routes?name=" + encodeURIComponent(name), { method: "DELETE" }); refresh(); }
+    async function addBreakpoint() {
+      await postJson("/api/breakpoints", { method: document.getElementById("bpMethod").value, pathContains: document.getElementById("bpPath").value });
+      document.getElementById("bpMethod").value = "";
+      document.getElementById("bpPath").value = "";
+      refresh();
+    }
+    async function delBreakpoint(id) { await fetch("/api/breakpoints?id=" + encodeURIComponent(id), { method: "DELETE" }); refresh(); }
+    async function clearStale() { await fetch("/api/stale", { method: "DELETE" }); refresh(); }
+    async function setSeed() { await postJson("/api/seed", { seed: parseInt(document.getElementById("seedInput").value || "42", 10) }); refresh(); }
+    async function decide(id, payload) { await postJson("/api/decide", { id, decision: payload }); refresh(); }
+    async function customDeliver(id) {
+      await decide(id, {
+        action: "deliver",
+        delayMs: parseInt(document.getElementById("delay-" + id).value || "0", 10),
+        customStatus: parseInt(document.getElementById("status-" + id).value || "0", 10),
+        customBody: document.getElementById("body-" + id).value,
+        throttleBytesPerSec: parseInt(document.getElementById("throttle-" + id).value || "0", 10),
+        truncateBytes: parseInt(document.getElementById("trunc-" + id).value || "0", 10)
+      });
+    }
+    async function applySkew() { await postJson("/api/nemesis/skew", { target: "enterprise-service", skewMs: parseInt(document.getElementById("skewSlider").value, 10) }); refreshNemesis(); }
+    async function freezeContainer(id) { await postJson("/api/nemesis/freeze", { id, durationMs: 22000 }); refreshNemesis(); }
+    async function killContainer(id) { await postJson("/api/nemesis/kill", { id }); refreshNemesis(); }
+
+    async function refreshOracle() {
+      const r = await (await fetch("/api/oracle")).json();
+      const badge = document.getElementById("oracleBadge");
+      badge.textContent = r.status;
+      badge.className = "badge " + r.status;
+      const body = document.getElementById("oracleBody");
+      if (!r.connected) {
+        body.innerHTML = `Postgres offline (${r.error || "start cage/docker-compose.yml"})`;
+        return;
+      }
+      body.innerHTML = `Payments: ${r.totalPayments} ($${r.totalAmount}) | Balances: $${r.totalBalances} (Expected sum: $${r.initialExpected})` +
+        (r.violations && r.violations.length ? `<pre style="color:#ff7b72">${r.violations.map(v => v.invariant + ": " + v.details).join("\n")}</pre>` : '<div style="color:var(--green);margin-top:4px">All SQL invariants hold.</div>');
+    }
+
+    async function refreshNemesis() {
+      const n = await (await fetch("/api/nemesis/status")).json();
+      const el = document.getElementById("nemesisList");
+      if (n.dockerErr) {
+        el.innerHTML = `Docker API unreachable (${n.dockerErr}). Clock skew files ready in <code>${n.skewDir}</code>.`;
+        return;
+      }
+      const list = n.containers || [];
+      el.innerHTML = list.length === 0 ? "No containers running." : list.map(c => `
+        <div class="row">
+          <span>${(c.Names||[])[0] || c.Id.slice(0,12)} (${c.State})</span>
+          <span class="actions" style="margin:0">
+            <button class="warn" onclick="freezeContainer('${c.Id}')">Freeze 22s (SIGSTOP)</button>
+            <button class="danger" onclick="killContainer('${c.Id}')">Kill (SIGKILL)</button>
+          </span>
+        </div>`).join("");
+    }
+
+    async function refresh() {
+      const s = await (await fetch("/api/state")).json();
+      modeSel.value = s.mode;
+      linkSel.value = s.linkProfile;
+      document.getElementById("seedInput").value = s.seed;
+      document.getElementById("meta").textContent = `seed=${s.seed} | link=${s.linkProfile} (bad=${s.badLink}) | proxy=/trap/<route>/...`;
+
+      document.getElementById("routesList").innerHTML = (s.routes || []).map(r =>
+        `<div class="row"><span>/trap/${r.name} &rarr; ${r.target}</span><button class="danger" onclick="delRoute('${r.name}')">x</button></div>`).join("") || '<div class="mono" style="font-size:12px;color:var(--muted)">No routes yet.</div>';
+
+      document.getElementById("bpList").innerHTML = (s.breakpointRules || []).map(b =>
+        `<div class="row"><span>${b.method || "*"} ${b.pathContains || "*"}</span><button class="danger" onclick="delBreakpoint('${b.id}')">x</button></div>`).join("") || '<div class="mono" style="font-size:12px;color:var(--muted)">Pausing all traffic (no filter rules).</div>';
+
+      document.getElementById("staleCount").textContent = `Stale Cache: ${(s.staleCache || []).length}`;
+
+      const pending = s.pending || [];
+      document.getElementById("pendingCount").textContent = pending.length;
+      document.getElementById("pendingList").innerHTML = pending.length === 0
+        ? '<div class="mono" style="color:var(--muted);font-size:12px">No paused frames.</div>'
+        : pending.map(f => `
+          <div class="frame">
+            <div class="frame-head">
+              <span><strong>${f.route}</strong> &middot; ${f.method} ${f.path} ${f.status ? "(" + f.status + ")" : ""}</span>
+              <span class="badge ${f.phase}">${f.phase}</span>
+            </div>
+            <pre>${(f.bodyPreview || "(empty body)").replace(/</g, "&lt;")}</pre>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+              <input id="delay-${f.id}" type="number" placeholder="Delay ms" style="width:95px" />
+              <input id="status-${f.id}" type="number" placeholder="Status" style="width:75px" />
+              <input id="throttle-${f.id}" type="number" placeholder="Throttle B/s" style="width:105px" />
+              <input id="trunc-${f.id}" type="number" placeholder="Truncate B" style="width:95px" />
+            </div>
+            <textarea id="body-${f.id}" rows="2" placeholder="Optional custom JSON body override..." style="width:100%;margin-top:6px"></textarea>
+            <div class="actions">
+              <button class="primary" onclick='decide("${f.id}", {action:"deliver"})'>Deliver</button>
+              <button onclick='customDeliver("${f.id}")'>Deliver Modified</button>
+              <button class="warn" onclick='decide("${f.id}", {action:"deliver", delayMs:21000})'>Stall 21s</button>
+              ${f.phase === "REQUEST" ? `<button class="warn" onclick='decide("${f.id}", {action:"duplicate_concurrent", duplicateN:2})'>Concurrent 2x</button>` : `<button class="warn" onclick='decide("${f.id}", {action:"deliver", cacheStale:true})'>Cache &amp; Serve Stale</button>`}
+              <button class="danger" onclick='decide("${f.id}", {action:"rst"})'>TCP RST</button>
+              <button class="danger" onclick='decide("${f.id}", {action:"drop"})'>Drop</button>
+              <button class="danger" onclick='decide("${f.id}", {action:"inject_503"})'>503</button>
+            </div>
+          </div>`).join("");
+
+      const trace = (s.trace || []).slice().reverse();
+      document.getElementById("traceCount").textContent = trace.length;
+      document.getElementById("traceList").innerHTML = trace.map(t => `
+        <div class="row">
+          <span>#${t.seq} [${t.route}] ${t.phase} ${t.method} ${t.path} ${t.status || ""}</span>
+          <span style="color:${t.action === "deliver" ? "var(--green)" : "var(--red)"}">${t.action}${t.delayMs ? " +" + t.delayMs + "ms" : ""}</span>
+        </div>`).join("");
+    }
+
+    modeSel.addEventListener("change", async () => { await postJson("/api/mode", { mode: modeSel.value }); refresh(); });
+    linkSel.addEventListener("change", async () => { await postJson("/api/link", { linkProfile: linkSel.value }); refresh(); });
+
+    new EventSource("/api/events").onmessage = () => refresh();
+    refresh();
+    refreshOracle();
+    refreshNemesis();
+    setInterval(refreshOracle, 5000);
+  </script>
+</body>
+</html>

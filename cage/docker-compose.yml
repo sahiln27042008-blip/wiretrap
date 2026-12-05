@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wiretrap
+      POSTGRES_DB: cage
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+  enterprise-service:
+    build:
+      context: ..
+      dockerfile: cage/enterprise-service/Dockerfile
+    depends_on:
+      - postgres
+    environment:
+      PORT: "3001"
+      PGHOST: postgres
+      PGUSER: wiretrap
+      PGDATABASE: cage
+      LD_PRELOAD: /usr/local/lib/clockskew.so
+      WIRETRAP_CLOCK_SKEW_FILE: /skew/enterprise-service.ms
+    ports:
+      - "3001:3001"
+    volumes:
+      - ../skew:/skew:ro

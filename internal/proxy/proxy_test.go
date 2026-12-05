@@ -25,26 +25,29 @@ func TestInteractiveBreakpointsAndPostCommitRST(t *testing.T) {
 		Mode:        "interactive",
 		Seed:        42,
 		LinkProfile: "fiber-healthy",
-		Routes:      []RouteConfig{{Name: "db", Target: upstream.URL}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer eng.Close()
 
+	// Dynamic route registration without CLI flags
+	if err := eng.UpsertRoute("db", upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+
 	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		eng.HandleProxy("db", "/write", w, r)
+		eng.HandleProxy("db", r.URL.Path, w, r)
 	}))
 	defer trap.Close()
 
 	// Test 1: Pause REQUEST -> Deliver, then pause RESPONSE after DB commit -> TCP RST!
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := http.Post(trap.URL, "application/json", strings.NewReader(`{"amount":500}`))
+		_, err := http.Post(trap.URL+"/charge", "application/json", strings.NewReader(`{"amount":500}`))
 		errCh <- err
 	}()
 
-	// Wait for REQUEST breakpoint
 	var reqID string
 	for i := 0; i < 50; i++ {
 		snap := eng.Snapshot()
@@ -60,7 +63,6 @@ func TestInteractiveBreakpointsAndPostCommitRST(t *testing.T) {
 	}
 	eng.Decide(reqID, Decision{Action: ActionDeliver})
 
-	// Wait for RESPONSE breakpoint (DB has already committed!)
 	var respID string
 	for i := 0; i < 50; i++ {
 		snap := eng.Snapshot()
@@ -76,17 +78,25 @@ func TestInteractiveBreakpointsAndPostCommitRST(t *testing.T) {
 	}
 	eng.Decide(respID, Decision{Action: ActionReset})
 
-	clientErr := <-errCh
-	if clientErr == nil {
+	if clientErr := <-errCh; clientErr == nil {
 		t.Fatal("expected client error after post-commit TCP RST")
 	}
 	if dbCommits.Load() != 1 {
 		t.Fatalf("expected 1 DB commit before RST, got %d", dbCommits.Load())
 	}
 
-	// Test 2: Custom modified response
+	// Test 2: Stale-read cache injection + Conditional Breakpoint bypass
+	eng.AddBreakpointRule(BreakpointRule{Method: "POST", PathContains: "/charge"})
+	// GET /balance should bypass pause queue because rule only matches POST /charge!
+	resp, err := http.Get(trap.URL + "/balance")
+	if err != nil {
+		t.Fatalf("unexpected error on conditional bypass: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Remove rule, cache stale on GET /balance
+	eng.DeleteBreakpointRule(eng.Snapshot()["breakpointRules"].([]BreakpointRule)[0].ID)
 	go func() {
-		// Wait for paused REQUEST and RESPONSE
 		for i := 0; i < 100; i++ {
 			snap := eng.Snapshot()
 			pending := snap["pending"].([]*PendingFrame)
@@ -94,21 +104,55 @@ func TestInteractiveBreakpointsAndPostCommitRST(t *testing.T) {
 				if f.Phase == PhaseRequest {
 					eng.Decide(f.ID, Decision{Action: ActionDeliver})
 				} else if f.Phase == PhaseResponse {
-					eng.Decide(f.ID, Decision{Action: ActionDeliver, CustomBody: `{"injected":"stale"}`})
+					eng.Decide(f.ID, Decision{Action: ActionDeliver, CacheStale: true})
 					return
 				}
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}()
-	resp, err := http.Post(trap.URL, "application/json", strings.NewReader(`{"read":1}`))
+	r2, err := http.Get(trap.URL + "/balance")
 	if err != nil {
-		t.Fatalf("unexpected error on custom deliver: %v", err)
+		t.Fatal(err)
 	}
-	b, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if string(b) != `{"injected":"stale"}` {
-		t.Fatalf("expected custom body, got %q", string(b))
+	_ = r2.Body.Close()
+
+	// Next GET /balance must hit stale cache without pausing or hitting upstream!
+	before := dbCommits.Load()
+	r3, err := http.Get(trap.URL + "/balance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3, _ := io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if dbCommits.Load() != before || r3.Header.Get("X-WireTrap-Stale-Cache") != "HIT" || string(b3) != `{"committed":true}` {
+		t.Fatalf("expected stale cache HIT, got header=%q body=%q", r3.Header.Get("X-WireTrap-Stale-Cache"), string(b3))
+	}
+
+	// Test 3: Concurrent 2x replay
+	beforeConcurrent := dbCommits.Load()
+	go func() {
+		for i := 0; i < 100; i++ {
+			snap := eng.Snapshot()
+			pending := snap["pending"].([]*PendingFrame)
+			for _, f := range pending {
+				if f.Phase == PhaseRequest {
+					eng.Decide(f.ID, Decision{Action: ActionDuplicateConcurrent, DuplicateN: 2})
+				} else if f.Phase == PhaseResponse {
+					eng.Decide(f.ID, Decision{Action: ActionDeliver})
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	r4, err := http.Post(trap.URL+"/charge", "application/json", strings.NewReader(`{"amount":100}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r4.Body.Close()
+	if dbCommits.Load()-beforeConcurrent != 2 {
+		t.Fatalf("expected 2 concurrent upstream commits, got %d", dbCommits.Load()-beforeConcurrent)
 	}
 }
 
